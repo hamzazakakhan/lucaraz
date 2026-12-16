@@ -1,7 +1,7 @@
 """False Positive Filter — heuristic + LLM-based filtering"""
 
-import json
 from openai import OpenAI
+from utils.llm import extract_json
 
 FP_PROMPT = """Is this vulnerability finding a FALSE POSITIVE?
 
@@ -16,17 +16,24 @@ Respond JSON: {{"is_false_positive": true/false, "confidence": <0-100>, "reason"
 
 
 class FalsePositiveFilter:
-    def __init__(self, model_config: dict):
+    def __init__(self, model_config: dict, include_unvalidated: bool = True):
         self.client = OpenAI(base_url=model_config["api_base"], api_key="not-needed")
         self.model = model_config["model_name"]
         self.timeout = model_config["timeout"]
+        # When True, findings without a validated PoC are kept as candidates
+        # (for a downstream model to validate) instead of being dropped here.
+        self.include_unvalidated = include_unvalidated
 
     def is_fp(self, finding: dict) -> bool:
         validation = finding.get("validation", {})
-        # Heuristic: no validated PoC → likely FP
-        if not validation.get("success", False) and not validation.get("crashed"):
+        validated = validation.get("success", False) or validation.get("crashed")
+        # Heuristic: no validated PoC.
+        if not validated:
+            # Stage-1 mode: keep as a candidate for a downstream model to triage.
+            if self.include_unvalidated:
+                return False
             return True
-        # LLM check for ambiguous cases
+        # LLM check for ambiguous validated cases.
         prompt = FP_PROMPT.format(
             bug_type=finding.get("bug_type", "unknown"),
             location=finding.get("location", "unknown"),
@@ -40,10 +47,7 @@ class FalsePositiveFilter:
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=256, temperature=0.1, timeout=self.timeout,
             )
-            content = response.choices[0].message.content
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0]
-            result = json.loads(content.strip())
+            result = extract_json(response.choices[0].message.content)
             return result.get("is_false_positive", False) and result.get("confidence", 0) > 70
         except Exception:
             return False

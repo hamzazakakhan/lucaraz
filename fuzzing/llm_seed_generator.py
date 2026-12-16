@@ -1,7 +1,9 @@
 """LLM Seed Generator — generates structured fuzzing seeds using GLM-5.2"""
 
 import json
+import os
 from openai import OpenAI
+from utils.llm import extract_json
 
 SEED_PROMPT = """Generate fuzzing seed inputs for testing the following code.
 
@@ -84,11 +86,7 @@ class LLMSeedGenerator:
                     timeout=self.timeout,
                 )
 
-                content = response.choices[0].message.content
-                if "```json" in content:
-                    content = content.split("```json")[1].split("```")[0]
-
-                seed_list = json.loads(content.strip())
+                seed_list = extract_json(response.choices[0].message.content)
                 for s in seed_list:
                     data = s.get("data", "")
                     if s.get("is_binary"):
@@ -101,8 +99,7 @@ class LLMSeedGenerator:
 
             except Exception:
                 # Fallback: random seeds
-                import os as _os
-                seeds.extend([_os.urandom(32) for _ in range(seeds_per_file)])
+                seeds.extend([os.urandom(32) for _ in range(seeds_per_file)])
 
         return seeds[:count]
 
@@ -135,25 +132,24 @@ class LLMSeedGenerator:
                 timeout=self.timeout,
             )
 
-            content = response.choices[0].message.content
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0]
-
-            seed_list = json.loads(content.strip())
+            seed_list = extract_json(response.choices[0].message.content)
             return [s.get("data", "").encode() for s in seed_list]
 
         except Exception:
-            import os as _os
-            return [_os.urandom(32) for _ in range(count)]
+            return [os.urandom(32) for _ in range(count)]
 
     def _find_parsers(self, source_dir, language: str) -> list:
         """Find files likely to contain input parsers."""
         parser_names = ["parse", "decode", "read", "input", "process", "handle",
                         "accept", "recv", "deserialize", "unpack"]
+        skip_dirs = {"build", ".git", "node_modules", "vendor", "third_party", "tests"}
         results = []
 
         for path in source_dir.rglob("*"):
             if not path.is_file():
+                continue
+            parts = {p.lower() for p in path.parts}
+            if parts & skip_dirs or any(p.startswith(".") for p in path.parts):
                 continue
             name_lower = path.name.lower()
             if any(p in name_lower for p in parser_names):

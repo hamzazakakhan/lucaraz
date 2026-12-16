@@ -79,12 +79,20 @@ class GraphRanker:
             "stats": stats,
         }
 
-    def rank_files(self, code_map: dict, language: str, project: str) -> list:
-        """Rank files by vulnerability likelihood using graph metrics."""
+    def rank_files(self, code_map: dict, language: str, project: str,
+                   scope_paths: list = None, high_value_files: list = None) -> list:
+        """Rank files by vulnerability likelihood using graph metrics.
+
+        scope_paths / high_value_files (from the target config) bias ranking
+        toward the in-scope attack surface instead of the whole tree.
+        """
         metrics = code_map["file_metrics"]
         reverse_calls = code_map["reverse_calls"]
         trust_boundaries = code_map["trust_boundaries"]
         data_flow = code_map["data_flow"]
+
+        scope_paths = [s.replace("\\", "/") for s in (scope_paths or [])]
+        high_value_files = [s.replace("\\", "/") for s in (high_value_files or [])]
 
         # Files on trust boundaries get bonus
         boundary_files = set()
@@ -131,15 +139,32 @@ class GraphRanker:
             # Sink count
             score += m["sink_count"] * 1.0
 
+            # Scope bias: boost files inside the configured bug-bounty scope,
+            # and strongly boost explicitly named high-value files.
+            norm = path.replace("\\", "/")
+            in_scope = any(sp in norm for sp in scope_paths) if scope_paths else True
+            is_high_value = any(hv in norm for hv in high_value_files)
+            if scope_paths and in_scope:
+                score += 5.0
+            if is_high_value:
+                score += 10.0
+
             scored.append({
                 "path": path,
                 "size": m["size"],
                 "priority": min(int(score) + 1, 5),
                 "score": round(score, 2),
+                "in_scope": in_scope,
+                "high_value": is_high_value,
                 "metrics": m,
             })
 
-        scored.sort(key=lambda x: x["score"], reverse=True)
+        # If a scope is defined, keep in-scope files first but don't discard the
+        # rest (they rank below, available if scope yields too few files).
+        if scope_paths:
+            scored.sort(key=lambda x: (x["in_scope"], x["score"]), reverse=True)
+        else:
+            scored.sort(key=lambda x: x["score"], reverse=True)
         return scored
 
     def _collect_sources(self, source_dir: Path, language: str) -> list:

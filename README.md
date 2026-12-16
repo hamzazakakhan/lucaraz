@@ -1,461 +1,247 @@
 # VULSCAN-X
 
-**GLM-5.1 Autonomous Zero-Day Discovery & Exploitation System**
+**LLM-assisted vulnerability discovery scaffold — a stage-1 bug-surfacing pipeline**
 
-A closed-loop, self-improving vulnerability research framework that autonomously discovers, validates, and exploits zero-day vulnerabilities in complex software systems.
+VULSCAN-X drives a small, locally-hosted language model over a codebase to
+**surface candidate security findings**, then — where a sandbox toolchain is
+available — attempts to validate them with PoCs, sanitizers and fuzzing. It is
+designed to run as the **first stage of a pipeline**: a cheap, local model does a
+broad first pass, and larger models (or humans) pick up the candidate findings it
+produces and work them into confirmed bugs.
 
----
-
-## 🎯 Overview
-
-VULSCAN-X is an advanced cybersecurity research tool that leverages Large Language Models (LLMs) and automated fuzzing to discover vulnerabilities in production software. The system employs a failure-driven learning loop where each unsuccessful attempt is analyzed, lessons are extracted, and strategies are adapted for subsequent exploration.
-
-### Key Features
-
-- **Autonomous Discovery**: Parallel agents analyze codebases using graph-based ranking
-- **Zero-Day Focus**: Specialized invariant-breaking for novel vulnerability patterns
-- **Closed-Loop Learning**: Beam search-driven strategy adaptation from failures
-- **Exploit Construction**: Automatic primitive extraction and chain building
-- **Sandboxed Execution**: Docker-based isolation with sanitizers
-- **Responsible Disclosure**: SHA-3 commitment schemes for timestamped findings
+> ⚠️ **For authorized security research only.** Only run this against code you own
+> or are explicitly permitted to test (e.g. a bug-bounty program whose scope you
+> are inside). You are responsible for complying with all applicable laws and
+> program rules.
 
 ---
 
-## 🏗️ Architecture
+## What it actually is
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           VULSCAN-X Architecture                             │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│  ┌──────────────┐    ┌──────────────┐    ┌──────────────┐                 │
-│  │   Target     │    │   Graph      │    │   Beam       │                 │
-│  │  Repository  │───▶│   Ranker     │───▶│   Search     │                 │
-│  └──────────────┘    └──────────────┘    └──────────────┘                 │
-│         │                   │                   │                          │
-│         ▼                   ▼                   ▼                          │
-│  ┌──────────────────────────────────────────────────────────────────────┐ │
-│  │                        Parallel Agents                               │ │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐               │ │
-│  │  │ Vuln Finder  │  │Invariant     │  │  PoC Writer  │               │ │
-│  │  │              │  │  Breaker     │  │              │               │ │
-│  │  └──────────────┘  └──────────────┘  └──────────────┘               │ │
-│  └──────────────────────────────────────────────────────────────────────┘ │
-│                                   │                                        │
-│                                   ▼                                        │
-│  ┌──────────────────────────────────────────────────────────────────────┐ │
-│  │                    Learning & Adaptation                             │ │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐               │ │
-│  │  │ Pattern      │  │ Strategy     │  │ Failure      │               │ │
-│  │  │ Index        │  │ Manager      │  │ Analysis     │               │ │
-│  │  └──────────────┘  └──────────────┘  └──────────────┘               │ │
-│  └──────────────────────────────────────────────────────────────────────┘ │
-│                                   │                                        │
-│                                   ▼                                        │
-│  ┌──────────────────────────────────────────────────────────────────────┐ │
-│  │                   Exploit Construction                                │ │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐               │ │
-│  │  │ Primitive    │  │ Chain        │  │ Constraint   │               │ │
-│  │  │ Extractor    │  │ Builder      │  │ Solver       │               │ │
-│  │  └──────────────┘  └──────────────┘  └──────────────┘               │ │
-│  └──────────────────────────────────────────────────────────────────────┘ │
-│                                   │                                        │
-│                                   ▼                                        │
-│  ┌──────────────────────────────────────────────────────────────────────┐ │
-│  │                      Validation & Triage                             │ │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐               │ │
-│  │  │ Sandbox      │  │ Severity     │  │ Dedup & FP   │               │ │
-│  │  │ Validator    │  │ Classifier   │  │ Filter       │               │ │
-│  │  └──────────────┘  └──────────────┘  └──────────────┘               │ │
-│  └──────────────────────────────────────────────────────────────────────┘ │
-│                                   │                                        │
-│                                   ▼                                        │
-│  ┌──────────────────────────────────────────────────────────────────────┐ │
-│  │                      Fuzzing Feedback Loop                           │ │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐               │ │
-│  │  │ AFL++/       │  │ LLM Seed     │  │ Coverage     │               │ │
-│  │  │ LibFuzzer    │  │ Generator    │  │ Analysis     │               │ │
-│  │  └──────────────┘  └──────────────┘  └──────────────┘               │ │
-│  └──────────────────────────────────────────────────────────────────────┘ │
-│                                   │                                        │
-│                                   ▼                                        │
-│  ┌──────────────────────────────────────────────────────────────────────┐ │
-│  │                      Disclosure & Reporting                          │ │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐               │ │
-│  │  │ SHA-3        │  │ CVSS         │  │ Novelty      │               │ │
-│  │  │ Commitment   │  │ Scoring      │  │ Detection    │               │ │
-│  │  └──────────────┘  └──────────────┘  └──────────────┘               │ │
-│  └──────────────────────────────────────────────────────────────────────┘ │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
+- **Model:** a small local model served over an **OpenAI-compatible HTTP API** —
+  this repo ships a pointer to `models/smollm2-q4km.gguf` (**SmolLM2-1.7B**,
+  Q4_K_M) served by **llama.cpp** or **Ollama**. Any OpenAI-compatible endpoint
+  works; swap the model in `config.yaml`.
+- **What it does well:** fast, broad, cheap *candidate* generation across a lot of
+  files, with live progress. It is a triage/first-pass tool.
+- **What it does not do:** a 1.7B quantized model will **not** autonomously find
+  and weaponize zero-days in hardened production code. Treat its output as leads to
+  be verified, not confirmed vulnerabilities. Validation/primitive/chain stages
+  only produce results when a build + sandbox toolchain is present and a PoC
+  actually reproduces.
 
 ---
 
-## 🔄 Workflow Diagram
+## Pipeline stages
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                        VULSCAN-X Execution Pipeline                        │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│  START                                                                       │
-│   │                                                                          │
-│   ▼                                                                          │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │ Phase 1: Intelligent Codebase Mapping                               │   │
-│  │ • Clone target repository                                           │   │
-│  │ • Build with sanitizers (ASan, UBSan)                               │   │
-│  │ • Build dependency graph                                             │   │
-│  │ • Rank files by vulnerability likelihood                             │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│   │                                                                          │
-│   ▼                                                                          │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │ Phase 2: Parallel Vulnerability Exploration                           │   │
-│  │ • Deploy multiple agents on top-ranked files                         │   │
-│  │ • Classical vulnerability detection                                  │   │
-│  │ • Invariant breaking (zero-day mode)                                 │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│   │                                                                          │
-│   ▼                                                                          │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │ Phase 3: Failure-Driven Learning Loop                                 │   │
-│  │ • Beam search over PoC strategies                                     │   │
-│  │ • Generate proof-of-concept attempts                                  │   │
-│  │ • Validate in sandbox                                                │   │
-│  │ • Record failures → Extract lessons → Retry                           │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│   │                                                                          │
-│   ▼                                                                          │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │ Phase 4: Primitive Extraction                                        │   │
-│  │ • Extract reusable exploit primitives                                 │   │
-│  │ • Store in primitive database                                         │   │
-│  │ • Categorize by type (memory corruption, logic, etc.)                 │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│   │                                                                          │
-│   ▼                                                                          │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │ Phase 5: Exploit Chain Construction                                   │   │
-│  │ • Combine primitives into exploit chains                              │   │
-│  │ • Solve constraints with constraint solver                           │   │
-│  │ • Track exploit state across attempts                                │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│   │                                                                          │
-│   ▼                                                                          │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │ Phase 6: Fuzzing Feedback Loop                                       │   │
-│  │ • Run AFL++/LibFuzzer on target functions                            │   │
-│  │ • Generate seeds using LLM                                            │   │
-│  │ • Analyze coverage and crashes                                        │   │
-│  │ • Feed new findings back to learning system                           │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│   │                                                                          │
-│   ▼                                                                          │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │ Phase 7: Triage & Reporting                                          │   │
-│  │ • Classify severity (CVSS)                                           │   │
-│  │ • Deduplicate against NVD database                                   │   │
-│  │ • Filter false positives                                             │   │
-│  │ • Detect novelty (zero-day potential)                                │   │
-│  │ • Generate SHA-3 commitments                                         │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│   │                                                                          │
-│   ▼                                                                          │
-│  END → Report saved to output/                                             │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
+ Rank ──► Analyze ──► (Attempt ─► Fail ─► Learn ─► Retry) ──► Triage ──► Report
+  │          │              │                                     │
+ scope-    LLM static    PoC + sandbox (optional)            candidates +
+ aware     analysis      validation, fuzzing                 validated bugs
 ```
+
+1. **Codebase mapping** — optional sanitizer build; graph-based file ranking
+   (call graph, data flow, trust boundaries, memory-op density), biased toward the
+   configured `scope_paths` / `high_value_files`.
+2. **Exploration** — per-file LLM analysis: a classical vuln finder plus (in
+   `zero-day` mode) an assumption/invariant breaker.
+3. **Learning loop** — beam search over PoC strategies; failures feed a
+   success/failure pattern index that steers later attempts.
+4. **Primitive extraction** — validated bugs are classified into exploit
+   primitives (OOB read/write, UAF, type confusion, …).
+5. **Chain construction** — primitives are combined into candidate exploit chains.
+6. **Fuzzing feedback** — LLM-seeded AFL++/libFuzzer run when a harness exists.
+7. **Triage & report** — CVSS severity, NVD dedup, false-positive filtering,
+   novelty scoring, SHA-3 discovery commitment; JSON report + summary.
+
+Stages 1, 3–6 degrade gracefully: if the build, Docker, or fuzzer aren't
+available, those steps are skipped and findings are still reported as
+**unvalidated candidates** (`triage.include_unvalidated: true`).
 
 ---
 
-## 📦 Installation
+## Requirements
 
-### Prerequisites
+- **Python 3.9+** (`pip install -r requirements.txt`)
+- A **local model server** exposing an OpenAI-compatible API (llama.cpp or Ollama)
+- **Optional (for validation/fuzzing, Linux):** Docker, Clang/LLVM, AFL++.
+  Without them the pipeline still runs and reports candidates.
 
-- Python 3.9+
-- Docker (for sandboxed execution)
-- Git
-- Clang/LLVM (for building with sanitizers)
+Runs on **Linux and Windows**. The core analysis pass is pure Python + HTTP. The
+build/validate/fuzz stages are Linux-oriented; on Windows (or when the tools are
+absent) they are skipped automatically.
 
-### Setup
+---
+
+## Install
 
 ```bash
-# Clone the repository
 git clone https://github.com/hamzazakakhan/lucaraz.git
 cd lucaraz
-
-# Install Python dependencies
 pip install -r requirements.txt
-
-# Ensure Docker is running
-docker --version
-
-# Configure your LLM endpoint (edit config.yaml)
-# Set model.api_base to your GLM-5.1 endpoint
 ```
 
-### Configuration
+### Serve the model
 
-Edit `config.yaml` to customize:
+**Option A — Ollama** (Linux/Windows/macOS):
+
+```bash
+# import the bundled gguf once, then serve (Ollama listens on :11434)
+printf 'FROM ./models/smollm2-q4km.gguf\n' > Modelfile
+ollama create smollm2-q4km -f Modelfile
+ollama run smollm2-q4km   # or just `ollama serve`
+# set in config: api_base http://localhost:11434/v1 , model_name smollm2-q4km
+```
+
+**Option B — llama.cpp** (Linux/Windows):
+
+```bash
+# build llama.cpp, then:
+llama-server -m models/smollm2-q4km.gguf -c 4096 --port 8080
+# set in config: api_base http://localhost:8080/v1 , model_name smollm2-q4km.gguf
+```
+
+> The `.gguf` is tracked via Git LFS. Run `git lfs install && git lfs pull` to
+> fetch the actual weights (the working copy is a ~130-byte pointer otherwise).
+
+---
+
+## Usage
+
+```bash
+# Run the Coinbase cb-mpc profile (point source_dir at a local clone first)
+python scaffold.py --config config_cbmpc.yaml
+
+# Analyze an arbitrary local/remote target
+python scaffold.py --target https://github.com/org/repo --name repo --language cpp
+
+# Useful flags
+python scaffold.py --config config_cbmpc.yaml --files-per-run 15   # cap files
+python scaffold.py --config config_cbmpc.yaml --no-progress        # plain logs (CI)
+```
+
+Point the scanner at a **local checkout** via `source_dir` in the target config
+(recommended — no cloning needed):
 
 ```yaml
-model:
-  api_base: "http://localhost:8000/v1"  # Your LLM endpoint
-  model_name: "GLM-5.1"
-  max_tokens: 8192
-  temperature: 0.3
+targets:
+  - name: "cb-mpc"
+    source_dir: "/path/to/your/clone/of/cb-mpc"
+    language: "cpp"
+    build_system: "cmake"
+    scope_paths: ["src/cbmpc/crypto/", "src/cbmpc/protocol/"]
+    high_value_files: ["src/cbmpc/crypto/base_ecc.cpp"]
+```
 
-agent:
-  max_iterations: 8
-  parallel_agents: 8
-  files_per_run: 50
+### Live progress
 
-mode: "zero-day"  # or "standard"
+While running you get a live display (via `rich`) with per-phase status, a
+**coverage bar, percentage, running findings count, elapsed time and ETA**. When
+`rich` is absent or output is redirected (e.g. CI), it falls back to periodic
+plain-text lines that still include percentage and ETA.
 
+---
+
+## Sandbox / PoC execution
+
+PoC execution mode is set under `sandbox` in the config:
+
+| `execution` | Behavior |
+|-------------|----------|
+| `auto` (default) | Use Docker if available **and** the runner image exists; else local only if `allow_local_exec: true`; else **skip** |
+| `docker` | Require Docker + runner image, else skip |
+| `local`  | Run PoCs directly on the host (requires `allow_local_exec: true`) — **not isolated** |
+| `skip`   | Never execute; every finding stays an unvalidated candidate |
+
+Model-generated PoCs are untrusted code. By default VULSCAN-X will **skip**
+execution rather than run them on your host. To enable Docker-isolated validation:
+
+```yaml
 sandbox:
-  runtime: "docker"
-  memory_limit: "4g"
-  cpu_limit: 4
+  execution: "auto"
+  auto_build_image: true    # builds the `vulnscan-runner` image on first run
 ```
+
+(Building the image needs network + a few minutes the first time.)
 
 ---
 
-## 🚀 Usage
+## Output
 
-### Basic Usage
+Each target writes to `output/<name>/`:
 
-```bash
-# Analyze a single target
-python scaffold.py --target https://github.com/FFmpeg/FFmpeg --name FFmpeg --language c
+- `report_<timestamp>.json` — the findings (the pipeline hand-off)
+- `summary.json` — counts by severity, validated vs. candidate, primitives, chains
+- `exploit_context.json` — accumulated exploit state
 
-# Run in zero-day mode
-python scaffold.py --target https://github.com/FFmpeg/FFmpeg --name FFmpeg --language c --mode zero-day
-
-# Use custom config
-python scaffold.py --target https://github.com/FFmpeg/FFmpeg --config config_cbmpc.yaml
-```
-
-### Batch Processing
-
-Edit `config.yaml` to add targets, then run:
-
-```bash
-# Process all configured targets
-python scaffold.py
-```
-
-### Example Targets
-
-The system comes pre-configured with high-value targets:
-
-- **FFmpeg** - Multimedia framework
-- **OpenSSH** - Secure shell protocol
-- **SQLite** - Embedded database
-- **Linux Kernel** - Operating system kernel
-- **Chromium** - Web browser engine
-- **OpenSSL** - Cryptography library
-- **Firecracker** - MicroVM
-
----
-
-## 🧩 Components
-
-### Agents (`agents/`)
-
-| Component | Description |
-|-----------|-------------|
-| `vuln_finder.py` | Classical vulnerability detection using pattern matching |
-| `invariant_breaker.py` | Zero-day focused invariant violation detection |
-| `poc_writer.py` | Proof-of-concept code generation |
-| `validator.py` | Sandbox-based PoC validation |
-| `primitive_extractor.py` | Extract reusable exploit primitives |
-| `chain_builder.py` | Construct exploit chains from primitives |
-
-### Exploration (`exploration/`)
-
-| Component | Description |
-|-----------|-------------|
-| `beam_search.py` | Beam search algorithm for strategy exploration |
-| `strategy_manager.py` | Manage and adapt exploitation strategies |
-
-### Learning (`learning/`)
-
-| Component | Description |
-|-----------|-------------|
-| `pattern_index.py` | Index success/failure patterns for learning |
-| `failure_db.json` | Database of failed attempts and lessons |
-| `success_db.json` | Database of successful strategies |
-
-### Fuzzing (`fuzzing/`)
-
-| Component | Description |
-|-----------|-------------|
-| `feedback_loop.py` | Integrate fuzzing with learning system |
-| `llm_seed_generator.py` | Generate fuzzing seeds using LLM |
-
-### Exploit (`exploit/`)
-
-| Component | Description |
-|-----------|-------------|
-| `primitive_db.py` | Database of exploit primitives |
-| `constraint_solver.py` | Solve constraints for exploit chains |
-
-### Sandbox (`sandbox/`)
-
-| Component | Description |
-|-----------|-------------|
-| `container.py` | Docker container management |
-| `builder.py` | Target build system integration |
-| `state_tracker.py` | Track exploit state across attempts |
-
-### Triage (`triage/`)
-
-| Component | Description |
-|-----------|-------------|
-| `severity.py` | CVSS severity classification |
-| `dedup.py` | Deduplication against NVD database |
-| `filter.py` | False positive filtering |
-
-### Disclosure (`disclosure/`)
-
-| Component | Description |
-|-----------|-------------|
-| `commit.py` | SHA-3 commitment scheme for timestamping |
-
----
-
-## 🔬 Learning System
-
-The learning system uses a failure-driven approach:
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                        Learning Loop Architecture                           │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│  Attempt PoC ──▶ Validate ──▶ Success?                                      │
-│       │              │          │                                           │
-│       │              │          ├─ Yes → Record Success Pattern            │
-│       │              │          │        - Strategy used                   │
-│       │              │          │        - Bug type                        │
-│       │              │          │        - Iterations                      │
-│       │              │          │        - Primitive extracted             │
-│       │              │          │                                           │
-│       │              │          └─ No → Analyze Failure                     │
-│       │              │                 - Extract failure reason             │
-│       │              │                 - Generate lesson                   │
-│       │              │                 - Update strategy weights           │
-│       │              │                 - Record in failure DB              │
-│       │              │                                                     │
-│       │              └─▶ Update Pattern Index                              │
-│       │                     - Decay old lessons (rate: 0.95)               │
-│       │                     - Reinforce successful patterns                │
-│       │                     - Apply lessons after threshold (5)             │
-│       │                                                                   │
-│       └─▶ Generate New Strategy (Beam Search)                              │
-│              - Select from pattern index                                    │
-│              - Adapt based on lessons                                       │
-│              - Retry with variant                                           │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## 📊 Output Format
-
-Findings are saved as JSON in the `output/` directory:
+Each finding looks like:
 
 ```json
 {
-  "target": "FFmpeg",
-  "file": "libavcodec/h264dec.c",
-  "line": 1234,
-  "bug_type": "buffer_overflow",
+  "bug_type": "heap-buffer-overflow",
+  "location": "src/cbmpc/crypto/base_ecc.cpp:120:ecc_decode",
+  "description": "...",
+  "trigger": "...",
+  "impact": "heap buffer overflow, potential RCE",
+  "confidence": 4,
   "severity": "high",
   "cvss": 7.5,
-  "poc": "/* Proof of concept code */",
-  "validation": {
-    "success": true,
-    "sanitizer": "address",
-    "crashed": true
-  },
-  "primitive": {
-    "type": "overflow",
-    "description": "Integer overflow leading to buffer overflow"
-  },
-  "novelty_score": 0.85,
-  "novelty_reason": "Pattern not found in NVD database",
-  "commitment": "sha3_256_hash_here"
+  "validated": false,
+  "candidate": true,
+  "discovery_method": "classical",
+  "novelty_score": 0.4,
+  "commitment": { "algorithm": "SHA3-256", "hash": "…", "timestamp": "…" }
 }
 ```
 
----
-
-## 🛡️ Safety & Ethics
-
-VULSCAN-X is designed for **responsible vulnerability research**:
-
-- **Sandboxed Execution**: All code runs in isolated Docker containers
-- **Responsible Disclosure**: SHA-3 commitments provide timestamped proof
-- **90-Day Timeline**: Configured disclosure timeline for vendors
-- **Human Review**: Findings require manual verification before disclosure
-
-### Usage Guidelines
-
-1. Only test on software you have permission to analyze
-2. Follow responsible disclosure practices
-3. Do not use for malicious purposes
-4. Report findings to vendors through proper channels
+`validated: true` means a PoC reproduced in the sandbox; `candidate: true` means
+it still needs downstream validation — the intended input to pipeline stage 2.
 
 ---
 
-## 🤝 Contributing
+## Configuration reference (key fields)
 
-Contributions are welcome! Areas for improvement:
-
-- Additional fuzzing engine integrations
-- More vulnerability detection patterns
-- Enhanced learning algorithms
-- Additional language support (Go, Java, etc.)
-- Improved visualization tools
-
-### Development Setup
-
-```bash
-# Run tests (if available)
-python -m pytest tests/
-
-# Format code
-black .
-flake8 .
+```yaml
+model:   { api_base, model_name, max_tokens, temperature, timeout }
+agent:   { parallel_agents, files_per_run, context_window, beam_width, beam_depth }
+sandbox: { execution, image, auto_build_image, allow_local_exec, sanitizers, timeout }
+triage:  { min_severity, dedup_check, novelty_detection, include_unvalidated }
+targets: [ { name, source_dir|url, language, build_system, scope_paths, high_value_files } ]
+output:  { dir }
 ```
 
 ---
 
-## 📝 License
+## Components
 
-This project is for research and educational purposes. Use responsibly and in accordance with applicable laws and regulations.
-
----
-
-## 🙏 Acknowledgments
-
-- GLM-5.1 language model for code analysis
-- AFL++, LibFuzzer, and Honggfuzz communities
-- NVD database for vulnerability deduplication
-- Docker for sandboxing infrastructure
-
----
-
-## 📧 Contact
-
-For questions or responsible disclosure coordination:
-- GitHub: https://github.com/hamzazakakhan/lucaraz
-- Issues: https://github.com/hamzazakakhan/lucaraz/issues
+| Area | Files |
+|------|-------|
+| Orchestrator | `scaffold.py` |
+| Ranking | `ranker.py` (scope-aware graph ranking) |
+| Agents | `agents/vuln_finder.py`, `agents/invariant_breaker.py`, `agents/poc_writer.py`, `agents/validator.py`, `agents/primitive_extractor.py`, `agents/chain_builder.py` |
+| Exploration | `exploration/beam_search.py`, `exploration/strategy_manager.py` |
+| Learning | `learning/pattern_index.py` |
+| Fuzzing | `fuzzing/feedback_loop.py`, `fuzzing/llm_seed_generator.py` |
+| Exploit | `exploit/primitive_db.py`, `exploit/constraint_solver.py` |
+| Sandbox | `sandbox/container.py`, `sandbox/builder.py`, `sandbox/state_tracker.py` |
+| Triage | `triage/severity.py`, `triage/dedup.py`, `triage/filter.py` |
+| Disclosure | `disclosure/commit.py` |
+| Utilities | `utils/llm.py` (tolerant JSON), `utils/progress.py` (progress + ETA) |
 
 ---
 
-**⚠️ Disclaimer**: This tool is for authorized security research only. Users are responsible for ensuring compliance with all applicable laws and regulations.
+## Limitations
+
+- Output quality is bounded by the model. SmolLM2-1.7B produces noisy leads;
+  expect false positives and treat findings as candidates.
+- Fuzzing needs an existing/compilable harness; library targets without one skip
+  the fuzzing stage.
+- Coverage-guided targeted seed generation is a stub (`_find_uncovered`).
+- NVD dedup requires network (and ideally an API key in `triage.nvd_api_key`).
+
+---
+
+## License
+
+For research and educational purposes. Use responsibly and lawfully.

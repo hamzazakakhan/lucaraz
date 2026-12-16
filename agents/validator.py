@@ -1,19 +1,67 @@
-"""PoC Validator — executes PoCs in isolated containers, checks sanitizer/crash/coverage"""
+"""PoC Validator — executes PoCs in isolated containers, checks sanitizer/crash/coverage
 
+Execution modes (sandbox.execution):
+  auto   — use Docker if available and the runner image exists; else fall back to
+           local ONLY if sandbox.allow_local_exec is true; else skip validation.
+  docker — require Docker + runner image, else skip.
+  local  — run on the host directly (requires allow_local_exec); NOT isolated.
+  skip   — never execute; every PoC is left unvalidated.
+
+When no safe runner is available, validation is SKIPPED (the finding is kept as an
+unvalidated candidate) rather than silently executing untrusted, model-generated
+code on the host.
+"""
+
+import os
+import shutil
 import subprocess
 import tempfile
-import os
 from pathlib import Path
 
 
 class PoCValidator:
-    """Validates PoCs by executing them in isolated Docker containers."""
+    """Validates PoCs by executing them in an isolated Docker container (or skips)."""
 
     def __init__(self, sandbox_config: dict):
         self.network = sandbox_config.get("network", "none")
         self.memory_limit = sandbox_config.get("memory_limit", "4g")
         self.cpu_limit = sandbox_config.get("cpu_limit", 4)
         self.timeout = sandbox_config.get("timeout", 120)
+        self.image = sandbox_config.get("image", "vulnscan-runner")
+        self.execution = sandbox_config.get("execution", "auto")
+        self.allow_local_exec = bool(sandbox_config.get("allow_local_exec", False))
+        self._runner = None  # resolved lazily: "docker" | "local" | "skip"
+
+    # -- runner resolution ---------------------------------------------
+    def _docker_usable(self) -> bool:
+        if shutil.which("docker") is None:
+            return False
+        try:
+            r = subprocess.run(["docker", "image", "inspect", self.image],
+                               capture_output=True, text=True, timeout=30)
+            return r.returncode == 0
+        except Exception:
+            return False
+
+    def resolve_runner(self) -> str:
+        if self._runner is not None:
+            return self._runner
+        mode = self.execution
+        if mode == "skip":
+            runner = "skip"
+        elif mode == "docker":
+            runner = "docker" if self._docker_usable() else "skip"
+        elif mode == "local":
+            runner = "local" if self.allow_local_exec else "skip"
+        else:  # auto
+            if self._docker_usable():
+                runner = "docker"
+            elif self.allow_local_exec:
+                runner = "local"
+            else:
+                runner = "skip"
+        self._runner = runner
+        return runner
 
     def validate(self, poc: dict, vuln: dict, source_dir: Path, language: str) -> dict:
         """Execute a PoC and check if it triggers the vulnerability."""
@@ -23,8 +71,13 @@ class PoCValidator:
         run_cmd = poc.get("run_cmd", "")
         expected = poc.get("expected_result", "")
 
-        if not poc_code or "Failed to generate" in poc_code:
+        if not poc_code or "Failed to generate" in poc_code or "generation failed" in poc_code:
             return {"success": False, "reason": "No valid PoC code"}
+
+        runner = self.resolve_runner()
+        if runner == "skip":
+            return {"success": False, "skipped": True,
+                    "reason": "no sandbox available — validation skipped"}
 
         with tempfile.TemporaryDirectory(prefix="vulscanx_poc_") as tmpdir:
             ext = self._get_extension(poc_type, language)
@@ -34,7 +87,7 @@ class PoCValidator:
 
             # Compile if needed
             if poc_type in ("c_program", "cpp_program") and compile_cmd:
-                compile_result = self._run_in_container(tmpdir, compile_cmd, source_dir)
+                compile_result = self._run(runner, tmpdir, compile_cmd, source_dir)
                 if compile_result["exit_code"] != 0:
                     return {
                         "success": False, "reason": "Compilation failed",
@@ -46,7 +99,7 @@ class PoCValidator:
             if not run_cmd:
                 run_cmd = self._default_run_cmd(poc_type)
 
-            exec_result = self._run_in_container(tmpdir, run_cmd, source_dir)
+            exec_result = self._run(runner, tmpdir, run_cmd, source_dir)
 
             sanitizer_hit = self._check_sanitizer(exec_result)
             crashed = self._check_crash(exec_result)
@@ -68,6 +121,11 @@ class PoCValidator:
                 "new_coverage": new_coverage,
             }
 
+    def _run(self, runner: str, workdir: str, command: str, source_dir: Path) -> dict:
+        if runner == "docker":
+            return self._run_in_container(workdir, command, source_dir)
+        return self._run_local(workdir, command, source_dir)
+
     def _run_in_container(self, workdir: str, command: str, source_dir: Path) -> dict:
         try:
             result = subprocess.run(
@@ -76,22 +134,24 @@ class PoCValidator:
                  "-v", f"{workdir}:/work:rw",
                  "-v", f"{source_dir}:/target:ro",
                  "--security-opt", "no-new-privileges",
-                 "vulnscan-runner", "sh", "-c", command],
+                 self.image, "sh", "-c", command],
                 capture_output=True, text=True, timeout=self.timeout,
             )
             return {"stdout": result.stdout, "stderr": result.stderr, "exit_code": result.returncode}
         except subprocess.TimeoutExpired:
             return {"stdout": "", "stderr": "TIMEOUT", "exit_code": -1}
-        except FileNotFoundError:
-            return self._run_local(workdir, command)
         except Exception as e:
             return {"stdout": "", "stderr": str(e), "exit_code": -1}
 
-    def _run_local(self, workdir: str, command: str) -> dict:
+    def _run_local(self, workdir: str, command: str, source_dir: Path) -> dict:
+        # Translate container paths to host paths for direct execution.
+        local_cmd = command.replace("/work", ".").replace("/target", str(source_dir))
         try:
-            result = subprocess.run(["sh", "-c", command], capture_output=True, text=True,
+            result = subprocess.run(local_cmd, shell=True, capture_output=True, text=True,
                                     timeout=self.timeout, cwd=workdir)
             return {"stdout": result.stdout, "stderr": result.stderr, "exit_code": result.returncode}
+        except subprocess.TimeoutExpired:
+            return {"stdout": "", "stderr": "TIMEOUT", "exit_code": -1}
         except Exception as e:
             return {"stdout": "", "stderr": str(e), "exit_code": -1}
 

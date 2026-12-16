@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""VULSCAN-X — GLM-5.2 Autonomous Zero-Day Discovery & Exploitation Scaffold
+"""VULSCAN-X — LLM-assisted vulnerability discovery scaffold
 
-Closed-loop, self-improving vulnerability research system:
-  Attempt → Fail → Analyze Failure → Learn → Explore Variants → Succeed
+Stage-1 bug-surfacing pipeline driven by a local, OpenAI-compatible model
+endpoint (e.g. SmolLM2 served by llama.cpp or Ollama). It surfaces candidate
+findings for downstream models/humans to validate, and — where a sandbox
+toolchain is available — attempts PoC validation, primitive extraction and
+exploit-chain construction.
+
+  Rank → Analyze → (Attempt → Fail → Learn → Retry) → Triage → Report
 
 Usage:
-    python scaffold.py --target <repo_url> [--mode zero-day] [--config config.yaml]
+    python scaffold.py --config config_cbmpc.yaml
+    python scaffold.py --target <repo_url> --name foo --language cpp
 """
 
 import argparse
@@ -13,12 +19,13 @@ import json
 import os
 import sys
 import yaml
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from utils.progress import ProgressReporter
 from agents.vuln_finder import VulnerabilityFinder
 from agents.invariant_breaker import InvariantBreaker
 from agents.poc_writer import PoCWriter
@@ -92,116 +99,214 @@ class VulscanX:
         # Triage
         self.classifier = SeverityClassifier()
         self.dedup = DedupChecker(self.config["triage"].get("nvd_api_key", ""))
-        self.fp_filter = FalsePositiveFilter(self.model_cfg)
+        self.fp_filter = FalsePositiveFilter(
+            self.model_cfg,
+            include_unvalidated=self.config["triage"].get("include_unvalidated", True),
+        )
         self.committer = SHA3Committer()
 
         # Graph-based ranking
         self.ranker = GraphRanker(self.model_cfg)
 
-        print(f"  VULSCAN-X initialized | Mode: {self.mode}")
+        # Runtime options (overridable from main()).
+        self.show_progress = True
+
+        print(f"  VULSCAN-X initialized | Mode: {self.mode} | Model: {self.model_cfg.get('model_name')}")
+
+    def check_endpoint(self) -> bool:
+        """Preflight: confirm the model endpoint answers. Non-fatal but visible."""
+        try:
+            self.finder.client.chat.completions.create(
+                model=self.model_cfg["model_name"],
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=1,
+                timeout=min(self.model_cfg.get("timeout", 120), 30),
+            )
+            return True
+        except Exception as e:
+            print(f"  WARNING: model endpoint {self.model_cfg.get('api_base')} not reachable: "
+                  f"{str(e)[:160]}")
+            print("  The pipeline will run but every LLM call will fail "
+                  "(expect an empty report). Start your model server first.")
+            return False
 
     def run_target(self, target_cfg: dict):
-        """Full closed-loop pipeline against a single target."""
+        """Full pipeline against a single target, with live progress + ETA."""
         name = target_cfg["name"]
         url = target_cfg.get("url", "")
         language = target_cfg["language"]
 
         print(f"\n{'='*70}")
         print(f"  VULSCAN-X | Target: {name} ({language}) | Mode: {self.mode}")
-        print(f"{'='*70}\n")
+        print(f"{'='*70}")
+
+        self.check_endpoint()
 
         workspace = self.output_dir / name
-        workspace.mkdir(exist_ok=True)
+        workspace.mkdir(parents=True, exist_ok=True)
 
-        # Support local source_dir override
         if target_cfg.get("source_dir"):
             source_dir = Path(target_cfg["source_dir"])
         else:
             source_dir = workspace / "source"
 
-        # Phase 1: Intelligent Codebase Mapping
-        print("[Phase 1] Intelligent Codebase Mapping...")
-        if not source_dir.exists():
-            self._clone_repo(url, source_dir)
+        with ProgressReporter(enabled=self.show_progress) as progress:
+            # Phase 1: Codebase Mapping -------------------------------------
+            progress.phase(1, "Intelligent Codebase Mapping")
+            if not source_dir.exists():
+                progress.note(f"Cloning {url} ...")
+                self._clone_repo(url, source_dir)
 
-        build_dir = workspace / "build"
-        build_result = self.builder.build(source_dir, build_dir, language, target_cfg.get("build_system", "make"))
-        build_ok = build_result.get("success", False)
-        if not build_ok:
-            print(f"  BUILD FAILED: {build_result.get('error', 'unknown')} — continuing with source-only analysis")
+            self._maybe_build_runner_image(progress)
 
-        # Graph-based file ranking
-        code_map = self.ranker.build_code_map(source_dir, language)
-        ranked_files = self.ranker.rank_files(code_map, language, name)
-        top_files = ranked_files[:self.agent_cfg["files_per_run"]]
-        print(f"  Code map: {code_map['stats']} | Top {len(top_files)} files selected")
+            build_dir = workspace / "build"
+            progress.note("Building target with sanitizers (optional) ...")
+            build_result = self.builder.build(
+                source_dir, build_dir, language, target_cfg.get("build_system", "make"))
+            if not build_result.get("success", False):
+                progress.note(f"Build skipped/failed ({build_result.get('error', 'unknown')[:80]}) "
+                              "— continuing with source-only analysis")
 
-        # Phase 2: Parallel Vulnerability Exploration
-        print("[Phase 2] Parallel Vulnerability Exploration...")
-        raw_findings = []
-        max_workers = self.agent_cfg["parallel_agents"]
+            code_map = self.ranker.build_code_map(source_dir, language)
+            ranked_files = self.ranker.rank_files(
+                code_map, language, name,
+                scope_paths=target_cfg.get("scope_paths"),
+                high_value_files=target_cfg.get("high_value_files"),
+            )
+            top_files = ranked_files[:self.agent_cfg["files_per_run"]]
+            progress.note(f"Code map: {code_map['stats']} | {len(top_files)} files selected for analysis")
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {}
-            for f in top_files:
-                futures[executor.submit(self._explore_file, f, name, language, source_dir)] = f
-            for future in as_completed(futures):
-                try:
-                    results = future.result()
-                    raw_findings.extend(results)
-                except Exception as e:
-                    print(f"  Agent error: {e}")
+            if not top_files:
+                progress.note("No source files found to analyze — check source_dir/language.")
 
-        print(f"  Raw findings: {len(raw_findings)}")
+            # Phase 2: Parallel Vulnerability Exploration -------------------
+            progress.phase(2, "Vulnerability Exploration (coverage + ETA)")
+            raw_findings = []
+            max_workers = max(1, int(self.agent_cfg.get("parallel_agents", 1)))
 
-        # Phase 3: Failure-Driven Learning Loop (beam search)
-        print("[Phase 3] Failure-Driven Learning Loop...")
-        validated = self._learning_loop(raw_findings, language, source_dir)
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = {executor.submit(self._explore_file, f, name, language, source_dir): f
+                           for f in top_files}
+                for future in progress.advance_mapped(
+                        as_completed(futures), total=len(futures),
+                        description="Analyzing files"):
+                    try:
+                        results = future.result()
+                        raw_findings.extend(results)
+                        progress.set_findings(len(raw_findings))
+                    except Exception as e:
+                        progress.note(f"Agent error: {str(e)[:120]}")
+            progress.note(f"Raw findings: {len(raw_findings)}")
 
-        # Phase 4: Primitive Extraction
-        print("[Phase 4] Primitive Extraction...")
-        primitives = []
-        for finding in validated:
-            prim = self.primitive_extractor.extract(finding, language)
-            if prim:
-                self.primitive_db.add(prim)
-                primitives.append(prim)
-                finding["primitive"] = prim
-        print(f"  Extracted {len(primitives)} exploit primitives")
+            # Phase 3: Failure-Driven Learning Loop -------------------------
+            progress.phase(3, "Failure-Driven Learning Loop (PoC attempts)")
+            validated = self._learning_loop(raw_findings, language, source_dir, progress)
+            validated_ids = {id(v) for v in validated}
+            for f in raw_findings:
+                f["validated"] = id(f) in validated_ids
+                f["candidate"] = not f["validated"]
+            progress.note(f"Validated: {len(validated)} | Candidates: "
+                          f"{len(raw_findings) - len(validated)}")
 
-        # Phase 5: Exploit Chain Construction
-        print("[Phase 5] Exploit Chain Construction...")
-        chains = self.chain_builder.build_chains(primitives, self.primitive_db, self.state_tracker)
-        for chain in chains:
-            print(f"  Chain: {' -> '.join(chain['steps'])}")
+            # Phase 4: Primitive Extraction ---------------------------------
+            progress.phase(4, "Primitive Extraction")
+            primitives = []
+            for finding in progress.track(validated, "Extracting primitives", total=len(validated)):
+                prim = self.primitive_extractor.extract(finding, language)
+                if prim:
+                    self.primitive_db.add(prim)
+                    primitives.append(prim)
+                    finding["primitive"] = prim
+                    self.state_tracker.add_primitive(prim)
+            progress.note(f"Extracted {len(primitives)} exploit primitives")
 
-        # Phase 6: Fuzzing Feedback Loop
-        print("[Phase 6] Fuzzing Feedback Loop...")
-        fuzz_results = self.fuzz_loop.run(source_dir, build_dir, language, self.seed_gen, self.pattern_index)
-        for fr in fuzz_results:
-            if fr.get("new_coverage") or fr.get("crash"):
-                raw_findings.append(fr)
+            # Phase 5: Exploit Chain Construction ---------------------------
+            progress.phase(5, "Exploit Chain Construction")
+            chains = self.chain_builder.build_chains(
+                primitives, self.primitive_db, self.state_tracker)
+            for chain in chains:
+                progress.note(f"Chain: {' -> '.join(chain.get('steps', []))}")
+            if not chains:
+                progress.note("No exploit chains constructed")
 
-        # Phase 7: Triage & Report
-        print("[Phase 7] Triage & Report...")
-        triaged = self._triage_findings(validated + fuzz_results, name)
+            # Phase 6: Fuzzing Feedback Loop --------------------------------
+            progress.phase(6, "Fuzzing Feedback Loop")
+            try:
+                fuzz_results = self.fuzz_loop.run(
+                    source_dir, build_dir, language, self.seed_gen, self.pattern_index)
+            except Exception as e:
+                progress.note(f"Fuzzing skipped: {str(e)[:120]}")
+                fuzz_results = []
+            progress.note(f"Fuzzing findings: {len(fuzz_results)}")
 
-        # Save state
+            # Phase 7: Triage & Report --------------------------------------
+            progress.phase(7, "Triage & Report")
+            candidates = raw_findings + fuzz_results
+            triaged = self._triage_findings(candidates, name, progress)
+
+        # Persist state + learning DBs
         self.state_tracker.save(workspace / "exploit_context.json")
         self.pattern_index.save()
 
-        # SHA-3 commitments (must be added before writing to include them in the report)
+        # SHA-3 commitments (added before writing so they appear in the report)
         for finding in triaged:
             finding["commitment"] = self.committer.commit(finding)
 
-        # Save results
         report_path = workspace / f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
         with open(report_path, "w") as f:
             json.dump(triaged, f, indent=2, default=str)
 
-        print(f"\n  RESULTS: {len(triaged)} validated | {len(primitives)} primitives | {len(chains)} chains")
-        print(f"  Report: {report_path}")
+        summary = self._summarize(triaged, primitives, chains, name, report_path)
+        with open(workspace / "summary.json", "w") as f:
+            json.dump(summary, f, indent=2, default=str)
+
+        self._print_summary(summary)
         return triaged
+
+    def _maybe_build_runner_image(self, progress):
+        """Build the sandbox runner image on request (sandbox.auto_build_image)."""
+        if not self.config["sandbox"].get("auto_build_image"):
+            return
+        if not self.container_mgr.docker_available():
+            progress.note("auto_build_image set but Docker not found — skipping image build")
+            return
+        if self.container_mgr.image_exists():
+            return
+        progress.note(f"Building sandbox image '{self.container_mgr.image}' (first run, may take minutes) ...")
+        result = self.container_mgr.build_runner_image()
+        if result.get("success"):
+            progress.note(f"Sandbox image ready: {result['image']}")
+        else:
+            progress.note(f"Image build failed ({result.get('error', '')[:80]}) — "
+                          "validation will be skipped")
+
+    def _summarize(self, triaged: list, primitives: list, chains: list,
+                   project: str, report_path: Path) -> dict:
+        by_sev = {}
+        validated = sum(1 for t in triaged if t.get("validated"))
+        for t in triaged:
+            by_sev[t.get("severity", "unknown")] = by_sev.get(t.get("severity", "unknown"), 0) + 1
+        return {
+            "project": project,
+            "generated": datetime.now().isoformat(),
+            "total_findings": len(triaged),
+            "validated": validated,
+            "candidates": len(triaged) - validated,
+            "by_severity": by_sev,
+            "primitives": len(primitives),
+            "chains": len(chains),
+            "report": str(report_path),
+        }
+
+    def _print_summary(self, summary: dict):
+        print(f"\n{'='*70}")
+        print(f"  RESULTS for {summary['project']}")
+        print(f"    Findings: {summary['total_findings']} "
+              f"(validated={summary['validated']}, candidates={summary['candidates']})")
+        print(f"    By severity: {summary['by_severity']}")
+        print(f"    Primitives: {summary['primitives']} | Chains: {summary['chains']}")
+        print(f"    Report: {summary['report']}")
+        print(f"{'='*70}")
 
     def _explore_file(self, file_info: dict, project: str, language: str, source_dir: Path) -> list:
         """Run multiple agents on a single file for diverse findings."""
@@ -219,11 +324,16 @@ class VulscanX:
 
         return findings
 
-    def _learning_loop(self, findings: list, language: str, source_dir: Path) -> list:
+    def _learning_loop(self, findings: list, language: str, source_dir: Path,
+                       progress=None) -> list:
         """Closed-loop: attempt -> fail -> learn -> retry with beam search."""
         validated = []
 
-        for finding in findings:
+        iterator = findings
+        if progress is not None:
+            iterator = progress.track(findings, "PoC attempts", total=len(findings))
+
+        for finding in iterator:
             # Beam search over PoC strategies
             beam_results = self.beam.search(
                 initial_state=finding,
@@ -306,10 +416,13 @@ class VulscanX:
         score -= 0.05 * iterations
         return max(0.0, score)
 
-    def _triage_findings(self, findings: list, project: str) -> list:
+    def _triage_findings(self, findings: list, project: str, progress=None) -> list:
         """Filter, classify, score, and novelty-detect findings."""
         validated = []
-        for finding in findings:
+        iterator = findings
+        if progress is not None:
+            iterator = progress.track(findings, "Triaging findings", total=len(findings))
+        for finding in iterator:
             severity = self.classifier.classify(finding)
             finding["severity"] = severity["level"]
             finding["cvss"] = severity["cvss"]
@@ -331,6 +444,11 @@ class VulscanX:
                 finding["novelty_score"] = novelty["score"]
                 finding["novelty_reason"] = novelty.get("reason", "")
 
+            # Drop internal beam-search scratch so the report stays a clean
+            # handoff to downstream models/humans.
+            finding.pop("last_failure", None)
+            finding.pop("last_lesson", None)
+
             validated.append(finding)
 
         return validated
@@ -346,17 +464,24 @@ class VulscanX:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="VULSCAN-X: Autonomous Zero-Day Discovery")
+    parser = argparse.ArgumentParser(description="VULSCAN-X: LLM-assisted vulnerability discovery")
     parser.add_argument("--target", help="Target repository URL")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--name", help="Target name")
     parser.add_argument("--language", default="c")
     parser.add_argument("--mode", choices=["standard", "zero-day"], default=None)
+    parser.add_argument("--files-per-run", type=int, default=None,
+                        help="Override number of top-ranked files to analyze")
+    parser.add_argument("--no-progress", action="store_true",
+                        help="Disable the live progress display (plain logs only)")
     args = parser.parse_args()
 
     scaffold = VulscanX(args.config)
     if args.mode:
         scaffold.mode = args.mode
+    if args.files_per_run is not None:
+        scaffold.agent_cfg["files_per_run"] = args.files_per_run
+    scaffold.show_progress = not args.no_progress
 
     if args.target:
         target = {

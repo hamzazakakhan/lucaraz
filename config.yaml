@@ -1,19 +1,23 @@
-# VULSCAN-X Configuration — GLM-5.2 Autonomous Zero-Day Discovery
+# VULSCAN-X Configuration — default/example profile
+# Points at a local OpenAI-compatible model endpoint (llama.cpp or Ollama).
+# The targets below are large, illustrative examples; for real use start from
+# config_cbmpc.yaml and point source_dir at a locally cloned target.
 
 model:
-  api_base: "http://localhost:8000/v1"
-  model_name: "GLM-5.2"
-  max_tokens: 8192
+  # llama.cpp server default is http://localhost:8080/v1 ; Ollama is http://localhost:11434/v1
+  api_base: "http://localhost:8080/v1"
+  model_name: "smollm2-q4km.gguf"   # must match what your server reports (e.g. `ollama list`)
+  max_tokens: 1024
   temperature: 0.3
-  timeout: 300
+  timeout: 180
 
 agent:
   max_iterations: 8
-  parallel_agents: 8
-  files_per_run: 50
-  context_window: 32000
-  beam_width: 5          # Beam search branching factor
-  beam_depth: 3          # Max depth per branch
+  parallel_agents: 2       # keep low for small local models
+  files_per_run: 25
+  context_window: 4096     # SmolLM2-1.7B context budget
+  beam_width: 3            # Beam search branching factor
+  beam_depth: 2            # Max depth per branch
 
 mode: "zero-day"         # "standard" or "zero-day"
 
@@ -24,6 +28,10 @@ sandbox:
   cpu_limit: 4
   timeout: 120
   sanitizers: ["address", "undefined"]
+  image: "vulnscan-runner"   # Docker image used to compile/run PoCs
+  execution: "auto"          # auto | docker | local | skip
+  auto_build_image: false    # build the runner image automatically on first run
+  allow_local_exec: false    # allow running PoCs on the host when Docker is unavailable (UNSAFE)
 
 fuzzing:
   engine: "afl++"        # "afl++", "libfuzzer", "honggfuzz"
@@ -99,6 +107,7 @@ triage:
   nvd_api_key: ""
   human_review: true
   novelty_detection: true  # Flag findings unlike known patterns
+  include_unvalidated: true   # keep unvalidated findings as candidates for downstream models
 
 disclosure:
   timeline_days: 90

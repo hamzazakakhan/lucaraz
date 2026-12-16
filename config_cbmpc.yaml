@@ -24,6 +24,10 @@ sandbox:
   cpu_limit: 4
   timeout: 120
   sanitizers: ["address", "undefined"]
+  image: "vulnscan-runner"   # Docker image used to compile/run PoCs
+  execution: "auto"          # auto | docker | local | skip
+  auto_build_image: false    # build the runner image automatically on first run
+  allow_local_exec: false    # allow running PoCs on the host when Docker is unavailable (UNSAFE)
 
 fuzzing:
   engine: "afl++"
@@ -84,6 +88,7 @@ triage:
   nvd_api_key: ""
   human_review: true
   novelty_detection: true
+  include_unvalidated: true   # keep unvalidated findings as candidates for downstream models
 
 disclosure:
   timeline_days: 90
